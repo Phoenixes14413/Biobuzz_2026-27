@@ -24,6 +24,9 @@ public class BiobuzzTeleop5 extends LinearOpMode {
     private static final long READY_NS = 150_000_000L;
     private static final long LEARN_COOLDOWN_NS = 400_000_000L;
     private static final double READY_RPM = 150.0;
+    // Slew the requested speed only; feedback remains free to recover after shots.
+    private static final double SPINUP_RPM_PER_SEC = 4500.0;
+    private static final double SPINDOWN_RPM_PER_SEC = 9000.0;
     private static final int[] TUNE_RPM = {2000, 3800, 2600, 4500, 3200, 4000};
     private static final long TUNE_STAGE_NS = 1_800_000_000L;
 
@@ -114,7 +117,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         intake2 = hardwareMap.tryGet(DcMotorEx.class, "outtake");
         setupIntake(intake, false);
         if (intake2 != null) setupIntake(intake2, true);
-        prefs = hardwareMap.appContext.getSharedPreferences("biobuzz_adaptive_v1", Context.MODE_PRIVATE);
+        prefs = hardwareMap.appContext.getSharedPreferences("biobuzz_adaptive_stable_v2", Context.MODE_PRIVATE);
         pollen = new Launcher("Pollen", "pollenOuttake", "pollenGate", false);
         nectar = new Launcher("Nectar", "nectarOuttake", "nectarGate", true);
         imu = initImu("imu", RevHubOrientationOnRobot.LogoFacingDirection.RIGHT,
@@ -301,7 +304,8 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         final Model model = new Model();
         String fault, key;
         double rawRpm = Double.NaN, filteredRpm = Double.NaN;
-        double integral, duty, oldX, oldV;
+        double integral, duty, oldX, oldV, referenceRpm;
+        boolean wasRunning;
         int target;
         long sampleTime, readySince, learnAfter, stallSince, reverseSince;
         boolean gateOpen, ready, previousLearn, allowFeed;
@@ -330,7 +334,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 rpm = Math.min(MAX_RPM, rpm);
                 if (rpm != target || feed != allowFeed) {
                     setGate(false, now); readySince = 0; ready = false;
-                    if (Math.abs(rpm - target) >= 1000) integral = 0;
+                    // Preserve integral across live speed changes; OFF resets it.
                     target = rpm; allowFeed = feed;
                 }
                 if (sampleTime != 0 && now - sampleTime < SAMPLE_NS) return;
@@ -343,16 +347,29 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 if (!first && previousLearn && !gateOpen && now >= learnAfter) {
                     model.observe(oldX, x, duty * (oldV + volts) / (2 * REF_V), dt);
                 }
-                model.tune(dt);
-                filteredRpm = first ? rawRpm : filteredRpm + dt / (.065 + dt) * (rawRpm - filteredRpm);
-                double error = (target - filteredRpm) / MAX_RPM;
-                double ff = model.ks + model.kv * target / MAX_RPM;
+                // Keep gains constant during a firing run. Learn in the background,
+                // then apply accepted model coefficients when the launcher is OFF.
+                // Calibration also uses fixed gains, making identification consistent.
+                if (first) {
+                    referenceRpm = clamp(rawRpm, 0, target);
+                    integral = 0;
+                    wasRunning = true;
+                }
+                double delta = target - referenceRpm;
+                referenceRpm += clamp(delta, -SPINDOWN_RPM_PER_SEC * dt,
+                        SPINUP_RPM_PER_SEC * dt);
+                filteredRpm = first ? rawRpm : filteredRpm + dt / (.025 + dt) * (rawRpm - filteredRpm);
+                double error = (referenceRpm - filteredRpm) / MAX_RPM;
+                double ff = model.ks + model.kv * referenceRpm / MAX_RPM;
                 // Cap estimated applied voltage at the motor's nominal 12 V.
                 double limit = Math.min(volts, REF_V) / REF_V;
                 double unsat = ff + model.kp * error + integral;
-                // Conditional integration: no windup while saturated in the wrong direction.
-                if (!((unsat >= limit && error > 0) || (unsat <= 0 && error < 0))) {
-                    integral = clamp(integral + model.ki * error * dt, -.35, .35);
+                // Hold integration during reference ramps, then integrate slowly
+                // far from target and normally near target. Prevents startup windup.
+                if (Math.abs(referenceRpm - target) < 1.0
+                        && !((unsat >= limit && error > 0) || (unsat <= 0 && error < 0))) {
+                    double iScale = Math.abs(error) > .05 ? .15 : 1.0;
+                    integral = clamp(integral + model.ki * iScale * error * dt, -.35, .35);
                 }
                 double u = clamp(ff + model.kp * error + integral, 0, limit);
                 duty = clamp(u * REF_V / volts, 0, 1);
@@ -365,7 +382,8 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                     if (reverseSince == 0) reverseSince = now;
                     if (now - reverseSince > 250_000_000L) { fail("Wrong encoder direction"); return; }
                 } else reverseSince = 0;
-                boolean inBand = target >= 500 && Math.abs(rawRpm - target) <= READY_RPM
+                boolean inBand = target >= 500 && Math.abs(referenceRpm - target) < 1.0
+                        && Math.abs(rawRpm - target) <= READY_RPM
                         && Math.abs(filteredRpm - target) <= READY_RPM;
                 if (inBand) { if (readySince == 0) readySince = now; ready = now - readySince >= READY_NS; }
                 else { readySince = 0; ready = false; }
@@ -380,15 +398,19 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             gateOpen = open; learnAfter = now + LEARN_COOLDOWN_NS;
         }
         void off() {
-            if (gate != null && gateOpen) {
-                try { gate.setPosition(GATE_CLOSED); gateOpen = false; }
+            if (gate != null && (gateOpen || fault != null)) {
+                try { gate.setPosition(GATE_CLOSED); gateOpen = false; learnAfter = System.nanoTime() + LEARN_COOLDOWN_NS; }
                 catch (RuntimeException e) { if (fault == null) fault = "Gate close failed"; }
             }
             if (motor != null) {
                 try { motor.setPower(0); }
                 catch (RuntimeException e) { if (fault == null) fault = "Motor stop failed"; }
             }
-            target = 0; duty = integral = 0; ready = false;
+            // Commit a physically plausible, confident model only between runs.
+            // A launcher fault prevents installing new coefficients.
+            if (wasRunning && fault == null && model.learned) model.applyModel(1.0);
+            wasRunning = false;
+            target = 0; referenceRpm = 0; duty = integral = 0; ready = false;
             readySince = sampleTime = stallSince = reverseSince = 0;
             rawRpm = filteredRpm = Double.NaN; previousLearn = false;
         }
@@ -415,6 +437,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             telemetry.addData(label, "%s | selected %d | target %d | actual %.0f RPM",
                     fault != null ? "FAULT: " + fault : target == 0 ? "OFF" : ready ? "READY" : "SPINNING",
                     cmd.rpm, target, rawRpm);
+            telemetry.addData(label + " ramp reference", "%.0f RPM", referenceRpm);
             telemetry.addData(label + " power/gate", "%.0f%% | %s", duty * 100,
                     gate == null ? "MISSING" : gateOpen ? "OPEN" : "CLOSED");
             telemetry.addData(label + " PI/F", "P %.3f I %.3f D 0 kV %.3f kS %.3f",
