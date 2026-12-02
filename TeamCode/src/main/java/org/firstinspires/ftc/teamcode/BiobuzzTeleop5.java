@@ -15,7 +15,9 @@ import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 
 @TeleOp(name = "BiobuzzTeleop5", group = "Linear Opmode")
 public class BiobuzzTeleop5 extends LinearOpMode {
-    private static final int MAX_RPM = 6000, STEP = 100, START_RPM = 4000;
+    private static final int MAX_RPM = 6000;
+    // Change this constant to adjust the fixed shooter speed.
+    private static final int SHOOTER_RPM = 4000;
     private static final double TICKS_PER_REV = 28.0, REF_V = 12.0;
     private static final double GATE_CLOSED = 150.0 / 300.0;
     private static final double GATE_OPEN = 90.0 / 300.0;
@@ -27,21 +29,16 @@ public class BiobuzzTeleop5 extends LinearOpMode {
     // Slew the requested speed only; feedback remains free to recover after shots.
     private static final double SPINUP_RPM_PER_SEC = 4500.0;
     private static final double SPINDOWN_RPM_PER_SEC = 9000.0;
-    private static final int[] TUNE_RPM = {2000, 3800, 2600, 4500, 3200, 4000};
-    private static final long TUNE_STAGE_NS = 1_800_000_000L;
 
     private DcMotor fl, fr, bl, br;
     private DcMotorEx intake, intake2;
     private IMU imu, imu2;
-    private Launcher pollen, nectar;
-    private final Command pc = new Command(), nc = new Command();
+    private Launcher pollen;
+    private final Command pc = new Command();
+    private final IntakeCommand secondaryIntake = new IntakeCommand();
     private SharedPreferences prefs;
     private double battery = Double.NaN;
     private boolean batteryFault;
-    private boolean calibrating, chordUsed;
-    private long chordSince, tuneSince;
-    private int tuneStage;
-    private String tuneStatus = "X+B held 1s (both OFF): calibration";
 
     // Existing TeleOp 3/4 dual-IMU drive and wall reset state.
     private double yaw1 = Double.NaN, yaw2 = Double.NaN;
@@ -57,9 +54,10 @@ public class BiobuzzTeleop5 extends LinearOpMode {
     @Override public void runOpMode() {
         try {
             initHardware();
-            telemetry.addLine("G2 A/Y: pollen RPM; RT toggle. D-pad D/U: nectar; LT toggle.");
-            telemetry.addLine("G2 B: stop both. X+B held 1s with both OFF: closed-gate calibration.");
-            telemetry.addLine("G1 drive unchanged. Clear the launchers before calibration.");
+            telemetry.addLine("G2 A: shooter toggle | left stick Y: intake");
+            telemetry.addLine("G2 B: intake2 toggle | Y: reverse intake2");
+            telemetry.addLine("Automatic model learning during normal shooter operation.");
+            telemetry.addLine("G1 drive unchanged. Both mechanisms start OFF.");
             telemetry.update();
             waitForStart();
             if (isStopRequested()) return;
@@ -72,32 +70,34 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 if (lastBatteryRead == 0 || now - lastBatteryRead >= SAMPLE_NS) {
                     battery = readBattery();
                     lastBatteryRead = now;
-                    if (!valid(battery) || battery < MIN_V || battery > MAX_V) batteryFault = true;
+                    if (!batteryFault && (!valid(battery) || battery < MIN_V || battery > MAX_V)) {
+                        batteryFault = true;
+                        pollen.fail("Battery cutoff");
+                    }
                 }
                 handleCommands(now);
-                updateDrive(now, calibrating);
-                double in = calibrating ? 0 : deadband(gamepad2.left_stick_y);
+                updateDrive(now, false);
+                double in = deadband(gamepad2.left_stick_y);
                 intake.setPower(in);
-                if (intake2 != null) intake2.setPower(in);
+                intake2.setPower(secondaryIntake.power(now));
 
                 if (batteryFault) {
-                    pc.enabled = nc.enabled = false;
-                    pollen.off(); nectar.off();
-                } else if (calibrating) {
-                    runCalibration(now);
+                    pc.enabled = false;
+                    pollen.off();
                 } else {
                     pollen.update(pc.target(), true, battery, now);
-                    nectar.update(nc.target(), true, battery, now);
                 }
                 if (now - lastTelemetry >= 100_000_000L) {
                     telemetry.addData("Battery", "%.2f V%s", battery,
-                            batteryFault ? " - LAUNCHERS LOCKED" : "");
-                    telemetry.addData("Calibration", tuneStatus);
-                    pollen.show(pc); nectar.show(nc);
+                            batteryFault ? " - SHOOTER LOCKED" : "");
+                    pollen.show(pc);
+                    telemetry.addData("Intake", "%.2f", in);
+                    telemetry.addData("Intake2", secondaryIntake.status(now));
+                    telemetry.addData("Intake2 port", intake2.getConnectionInfo() + " / " + intake2.getPortNumber());
                     telemetry.addData("Heading", "%.1f deg (%s)", Math.toDegrees(heading), source);
                     telemetry.addData("Wall reset", wallStatus);
                     telemetry.addData("IMU difference", "%.1f deg", Math.toDegrees(diff));
-                    telemetry.addLine("G2 B stops both | A/Y & RT | D-pad D/U & LT");
+                    telemetry.addLine("G2 A shooter | B intake2 | Y reverse intake2");
                     telemetry.update(); lastTelemetry = now;
                 }
                 idle();
@@ -106,7 +106,6 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             safeStop(fl); safeStop(fr); safeStop(bl); safeStop(br);
             safeStop(intake); safeStop(intake2);
             if (pollen != null) pollen.off();
-            if (nectar != null) nectar.off();
         }
     }
 
@@ -114,12 +113,15 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         fl = driveMotor("frontLeft", false); fr = driveMotor("frontRight", true);
         bl = driveMotor("backLeft", false); br = driveMotor("backRight", true);
         intake = hardwareMap.get(DcMotorEx.class, "intake");
-        intake2 = hardwareMap.tryGet(DcMotorEx.class, "outtake");
+        intake2 = hardwareMap.get(DcMotorEx.class, "intake2");
         setupIntake(intake, false);
-        if (intake2 != null) setupIntake(intake2, true);
-        prefs = hardwareMap.appContext.getSharedPreferences("biobuzz_adaptive_stable_v2", Context.MODE_PRIVATE);
-        pollen = new Launcher("Pollen", "pollenOuttake", "pollenGate", false);
-        nectar = new Launcher("Nectar", "nectarOuttake", "nectarGate", true);
+        setupIntake(intake2, true);
+        intake2.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        prefs = hardwareMap.appContext.getSharedPreferences("biobuzz_single_shooter_v1", Context.MODE_PRIVATE);
+        // Configure the former nectar motor as pollenOuttake, on its old port.
+        // Preserve its physical reverse direction. No second shooter is mapped.
+        pollen = new Launcher("Pollen shooter", "pollenOuttake", "pollenGate", true);
+        if (pollen.gate == null) telemetry.addLine("No pollenGate configured; shooter has no feed interlock.");
         imu = initImu("imu", RevHubOrientationOnRobot.LogoFacingDirection.RIGHT,
                 RevHubOrientationOnRobot.UsbFacingDirection.UP);
         imu2 = initImu("imu2", RevHubOrientationOnRobot.LogoFacingDirection.LEFT,
@@ -152,73 +154,68 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         return valid(result) ? result : Double.NaN;
     }
 
+    // Gamepad 2: A toggles once per press; start in OFF state.
     private static final class Command {
-        int rpm = START_RPM;
-        boolean enabled, upOld, downOld, triggerHeld;
-        void sync(boolean up, boolean down, double trigger) {
-            enabled = false; upOld = up; downOld = down; triggerHeld = trigger > .25;
-        }
-        void update(boolean up, boolean down, double trigger) {
-            if (!(up && down)) {
-                if (up && !upOld) rpm = rpm == MAX_RPM ? 0 : rpm + STEP;
-                if (down && !downOld) rpm = rpm == 0 ? MAX_RPM : rpm - STEP;
-            }
-            upOld = up; downOld = down;
-            if (triggerHeld) { if (trigger <= .25) triggerHeld = false; }
-            else if (trigger >= .50) { triggerHeld = true; enabled = !enabled; }
+        final int rpm = SHOOTER_RPM;
+        boolean enabled, aOld;
+        void sync(boolean a) { enabled = false; aOld = a; }
+        void update(boolean a) {
+            if (a && !aOld) enabled = !enabled;
+            aOld = a;
         }
         int target() { return enabled ? rpm : 0; }
     }
+
+    // B toggles run/stop. Y changes the selected direction, even while OFF.
+    // The configured REVERSE motor direction is the normal intake direction.
+    // Negative power reverses that direction without changing SDK configuration.
+    private static final class IntakeCommand {
+        private static final long REVERSAL_PAUSE_NS = 250_000_000L;
+        boolean enabled, reversed, bOld, yOld;
+        long pauseUntil;
+
+        void sync(boolean b, boolean y) {
+            enabled = false;
+            reversed = false;
+            bOld = b;
+            yOld = y;
+            pauseUntil = 0;
+        }
+
+        void update(boolean b, boolean y, long now) {
+            if (b && !bOld) enabled = !enabled;
+            if (y && !yOld) {
+                reversed = !reversed;
+                // Stop briefly before applying opposite full power. Also covers
+                // a reversal selected just after stopping the motor.
+                pauseUntil = now + REVERSAL_PAUSE_NS;
+            }
+            bOld = b;
+            yOld = y;
+        }
+
+        double power(long now) {
+            if (!enabled || now < pauseUntil) return 0.0;
+            return reversed ? -1.0 : 1.0;
+        }
+
+        String status(long now) {
+            String direction = reversed ? "REVERSED" : "NORMAL";
+            return (!enabled ? "OFF" : now < pauseUntil ? "REVERSING (PAUSE)" : "ON (100%)")
+                    + " | " + direction;
+        }
+    }
+
     private void syncCommands() {
-        pc.sync(gamepad2.y, gamepad2.a, gamepad2.right_trigger);
-        nc.sync(gamepad2.dpad_up, gamepad2.dpad_down, gamepad2.left_trigger);
+        pc.sync(gamepad2.a);
+        secondaryIntake.sync(gamepad2.b, gamepad2.y);
     }
+
     private void handleCommands(long now) {
-        boolean chord = gamepad2.x && gamepad2.b;
-        if (!chord) { chordSince = 0; chordUsed = false; }
-        if (calibrating) {
-            // B alone or either trigger aborts; require release before normal control.
-            if ((gamepad2.b && !gamepad2.x) || gamepad2.left_trigger >= .5
-                    || gamepad2.right_trigger >= .5 || batteryFault
-                    || pollen.fault != null || nectar.fault != null) {
-                endCalibration("ABORTED", false);
-            }
-            return;
-        }
-        if (chord || gamepad2.b || batteryFault) {
-            boolean wereOff = !pc.enabled && !nc.enabled;
-            syncCommands(); pollen.off(); nectar.off();
-            if (chord && (!wereOff || gamepad2.left_trigger > .25 || gamepad2.right_trigger > .25)) chordUsed = true;
-            if (chord && !chordUsed && !batteryFault && wereOff) {
-                if (chordSince == 0) chordSince = now;
-                if (now - chordSince >= 1_000_000_000L) {
-                    chordUsed = true;
-                    if (pollen.canCalibrate() && nectar.canCalibrate()) {
-                        calibrating = true; tuneStage = 0; tuneSince = now;
-                        pollen.model.resetLearning(); nectar.model.resetLearning();
-                    } else tuneStatus = "Cannot calibrate: missing motor/gate or fault";
-                }
-            }
-            return;
-        }
-        pc.update(gamepad2.y, gamepad2.a, gamepad2.right_trigger);
-        nc.update(gamepad2.dpad_up, gamepad2.dpad_down, gamepad2.left_trigger);
-    }
-    private void runCalibration(long now) {
-        if (now - tuneSince >= TUNE_STAGE_NS) { tuneStage++; tuneSince = now; }
-        if (tuneStage >= 2 * TUNE_RPM.length) { endCalibration("Finished", true); return; }
-        boolean first = tuneStage < TUNE_RPM.length;
-        int rpm = TUNE_RPM[tuneStage % TUNE_RPM.length];
-        tuneStatus = (first ? "Pollen" : "Nectar") + " calibration " + rpm + " RPM";
-        pollen.update(first ? rpm : 0, false, battery, now);
-        nectar.update(first ? 0 : rpm, false, battery, now);
-    }
-    private void endCalibration(String message, boolean save) {
-        calibrating = false; pollen.off(); nectar.off(); syncCommands();
-        if (save) {
-            boolean p = pollen.saveModel(), n = nectar.saveModel();
-            tuneStatus = message + ": saved pollen=" + p + ", nectar=" + n;
-        } else tuneStatus = message;
+        pc.update(gamepad2.a);
+        if (batteryFault || pollen.fault != null) pc.enabled = false;
+        // Shooter faults do not silently disable or toggle the separate intake.
+        secondaryIntake.update(gamepad2.b, gamepad2.y, now);
     }
 
     // Online identification: dx = dt/.05 * (-a*x + b*u - c).
@@ -279,11 +276,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                     && plausible(theta[0], theta[1], theta[2]);
         }
         // First-order plant has a natural PI tuning; D=0 avoids encoder noise.
-        // Smoothly approach bounded model-based gains, never install raw RLS estimates.
-        void tune(double dt) {
-            if (!learned) return;
-            applyModel(Math.min(1.0, dt / 1.5));
-        }
+        // Install bounded model-based gains only between shooter runs.
         void applyModel(double alpha) {
             double a = theta[0], b = theta[1], c = theta[2];
             if (!plausible(a,b,c)) return;
@@ -303,6 +296,8 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         ServoImplEx gate;
         final Model model = new Model();
         String fault, key;
+        int faultTarget;
+        double faultRpm = Double.NaN, faultVolts = Double.NaN, faultDuty = Double.NaN;
         double rawRpm = Double.NaN, filteredRpm = Double.NaN;
         double integral, duty, oldX, oldV, referenceRpm;
         boolean wasRunning;
@@ -325,7 +320,6 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 loadModel();
             } catch (RuntimeException e) { fail("Init: " + e.getMessage()); }
         }
-        boolean canCalibrate() { return fault == null && motor != null && gate != null; }
         void update(int rpm, boolean feed, double volts, long now) {
             if (fault != null || motor == null) return;
             try {
@@ -349,7 +343,6 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 }
                 // Keep gains constant during a firing run. Learn in the background,
                 // then apply accepted model coefficients when the launcher is OFF.
-                // Calibration also uses fixed gains, making identification consistent.
                 if (first) {
                     referenceRpm = clamp(rawRpm, 0, target);
                     integral = 0;
@@ -408,13 +401,22 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             }
             // Commit a physically plausible, confident model only between runs.
             // A launcher fault prevents installing new coefficients.
-            if (wasRunning && fault == null && model.learned) model.applyModel(1.0);
+            if (wasRunning && fault == null && model.learned) {
+                model.applyModel(1.0);
+                saveModel();
+            }
             wasRunning = false;
             target = 0; referenceRpm = 0; duty = integral = 0; ready = false;
             readySince = sampleTime = stallSince = reverseSince = 0;
             rawRpm = filteredRpm = Double.NaN; previousLearn = false;
         }
-        void fail(String why) { fault = why; off(); }
+        void fail(String why) {
+            if (fault == null) {
+                fault = why; faultTarget = target; faultRpm = rawRpm;
+                faultVolts = battery; faultDuty = duty;
+            }
+            off();
+        }
         void loadModel() {
             if (key == null) return;
             try {
@@ -437,6 +439,8 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             telemetry.addData(label, "%s | selected %d | target %d | actual %.0f RPM",
                     fault != null ? "FAULT: " + fault : target == 0 ? "OFF" : ready ? "READY" : "SPINNING",
                     cmd.rpm, target, rawRpm);
+            if (fault != null) telemetry.addData(label + " fault snapshot",
+                    "target %d | RPM %.0f | %.2f V | duty %.2f", faultTarget, faultRpm, faultVolts, faultDuty);
             telemetry.addData(label + " ramp reference", "%.0f RPM", referenceRpm);
             telemetry.addData(label + " power/gate", "%.0f%% | %s", duty * 100,
                     gate == null ? "MISSING" : gateOpen ? "OPEN" : "CLOSED");

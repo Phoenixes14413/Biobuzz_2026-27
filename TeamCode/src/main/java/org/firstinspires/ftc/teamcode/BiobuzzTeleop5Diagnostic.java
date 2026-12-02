@@ -13,7 +13,9 @@ import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 
 @TeleOp(name = "BiobuzzTeleop5Diagnostic", group = "Linear Opmode")
 public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
-    private static final int MAX_RPM = 6000, STEP = 100, START_RPM = 4000;
+    private static final int MAX_RPM = 6000;
+    // Change this constant to adjust the fixed shooter speed.
+    private static final int SHOOTER_RPM = 4000;
     private static final double TICKS_PER_REV = 28.0;
     private static final double GATE_CLOSED = 150.0 / 300.0;
     private static final double MIN_V = 9.0, MAX_V = 15.0;
@@ -24,8 +26,9 @@ public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
     private DcMotor fl, fr, bl, br;
     private DcMotorEx intake, intake2;
     private IMU imu, imu2;
-    private Launcher pollen, nectar;
-    private final Command pc = new Command(), nc = new Command();
+    private Launcher pollen;
+    private final Command pc = new Command();
+    private final IntakeCommand secondaryIntake = new IntakeCommand();
     private double battery = Double.NaN, minimumBattery = Double.POSITIVE_INFINITY;
     private boolean batteryFault;
     private double faultBattery = Double.NaN;
@@ -44,9 +47,10 @@ public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
     @Override public void runOpMode() {
         try {
             initHardware();
-            telemetry.addLine("G2 A/Y: pollen RPM; RT toggle. D-pad D/U: nectar; LT toggle.");
-            telemetry.addLine("DIAGNOSTIC: fixed hub PIDF; gates remain closed; B stops both.");
-            telemetry.addLine("Clear game pieces, keep hands away, test at low RPM first.");
+            telemetry.addLine("G2 A: shooter toggle | left stick Y: intake");
+            telemetry.addLine("G2 B: intake2 toggle | Y: reverse intake2");
+            telemetry.addLine("DIAGNOSTIC: fixed hub PIDF; gate remains closed.");
+            telemetry.addLine("Clear game pieces; keep hands away. Fixed speed: " + SHOOTER_RPM + " RPM.");
             telemetry.update();
             waitForStart();
             if (isStopRequested()) return;
@@ -62,32 +66,34 @@ public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
                     if (valid(battery)) minimumBattery = Math.min(minimumBattery, battery);
                     if (!batteryFault && (!valid(battery) || battery < MIN_V || battery > MAX_V)) {
                         batteryFault = true; faultBattery = battery;
-                        pollen.fail("Battery cutoff", battery); nectar.fail("Battery cutoff", battery);
+                        pollen.fail("Battery cutoff", battery);
                     }
                 }
                 handleCommands(now);
                 updateDrive(now, false);
                 double in = deadband(gamepad2.left_stick_y);
                 intake.setPower(in);
-                if (intake2 != null) intake2.setPower(in);
+                intake2.setPower(secondaryIntake.power(now));
 
                 if (batteryFault) {
-                    pc.enabled = nc.enabled = false;
-                    pollen.off(); nectar.off();
+                    pc.enabled = false;
+                    pollen.off();
                 } else {
                     pollen.update(pc.target(), battery, now);
-                    nectar.update(nc.target(), battery, now);
                 }
                 if (now - lastTelemetry >= 100_000_000L) {
                     telemetry.addData("Battery", "%.2f V%s", battery,
-                            batteryFault ? " - LAUNCHERS LOCKED" : "");
+                            batteryFault ? " - SHOOTER LOCKED" : "");
                     telemetry.addData("Min battery / fault voltage", "%.2f / %.2f V", minimumBattery, faultBattery);
-                    telemetry.addLine("DIAGNOSTIC: gates closed, fixed hub PIDF");
-                    pollen.show(pc); nectar.show(nc);
+                    telemetry.addLine("DIAGNOSTIC: gate closed, fixed hub PIDF");
+                    pollen.show(pc);
+                    telemetry.addData("Intake", "%.2f", in);
+                    telemetry.addData("Intake2", secondaryIntake.status(now));
+                    telemetry.addData("Intake2 port", intake2.getConnectionInfo() + " / " + intake2.getPortNumber());
                     telemetry.addData("Heading", "%.1f deg (%s)", Math.toDegrees(heading), source);
                     telemetry.addData("Wall reset", wallStatus);
                     telemetry.addData("IMU difference", "%.1f deg", Math.toDegrees(diff));
-                    telemetry.addLine("G2 B stops both | A/Y & RT | D-pad D/U & LT");
+                    telemetry.addLine("G2 A shooter | B intake2 | Y reverse intake2");
                     telemetry.update(); lastTelemetry = now;
                 }
                 idle();
@@ -96,7 +102,6 @@ public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
             safeStop(fl); safeStop(fr); safeStop(bl); safeStop(br);
             safeStop(intake); safeStop(intake2);
             if (pollen != null) pollen.off();
-            if (nectar != null) nectar.off();
         }
     }
 
@@ -104,11 +109,14 @@ public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
         fl = driveMotor("frontLeft", false); fr = driveMotor("frontRight", true);
         bl = driveMotor("backLeft", false); br = driveMotor("backRight", true);
         intake = hardwareMap.get(DcMotorEx.class, "intake");
-        intake2 = hardwareMap.tryGet(DcMotorEx.class, "outtake");
+        intake2 = hardwareMap.get(DcMotorEx.class, "intake2");
         setupIntake(intake, false);
-        if (intake2 != null) setupIntake(intake2, true);
-        pollen = new Launcher("Pollen", "pollenOuttake", "pollenGate", false);
-        nectar = new Launcher("Nectar", "nectarOuttake", "nectarGate", true);
+        setupIntake(intake2, true);
+        intake2.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        // Configure the former nectar motor as pollenOuttake, on its old port.
+        // Preserve its physical reverse direction. No second shooter is mapped.
+        pollen = new Launcher("Pollen shooter", "pollenOuttake", "pollenGate", true);
+        if (pollen.gate == null) telemetry.addLine("No pollenGate configured; shooter has no feed interlock.");
         imu = initImu("imu", RevHubOrientationOnRobot.LogoFacingDirection.RIGHT,
                 RevHubOrientationOnRobot.UsbFacingDirection.UP);
         imu2 = initImu("imu2", RevHubOrientationOnRobot.LogoFacingDirection.LEFT,
@@ -141,33 +149,68 @@ public class BiobuzzTeleop5Diagnostic extends LinearOpMode {
         return valid(result) ? result : Double.NaN;
     }
 
+    // Gamepad 2: A toggles once per press; start in OFF state.
     private static final class Command {
-        int rpm = START_RPM;
-        boolean enabled, upOld, downOld, triggerHeld;
-        void sync(boolean up, boolean down, double trigger) {
-            enabled = false; upOld = up; downOld = down; triggerHeld = trigger > .25;
-        }
-        void update(boolean up, boolean down, double trigger) {
-            if (!(up && down)) {
-                if (up && !upOld) rpm = rpm == MAX_RPM ? 0 : rpm + STEP;
-                if (down && !downOld) rpm = rpm == 0 ? MAX_RPM : rpm - STEP;
-            }
-            upOld = up; downOld = down;
-            if (triggerHeld) { if (trigger <= .25) triggerHeld = false; }
-            else if (trigger >= .50) { triggerHeld = true; enabled = !enabled; }
+        final int rpm = SHOOTER_RPM;
+        boolean enabled, aOld;
+        void sync(boolean a) { enabled = false; aOld = a; }
+        void update(boolean a) {
+            if (a && !aOld) enabled = !enabled;
+            aOld = a;
         }
         int target() { return enabled ? rpm : 0; }
     }
-    private void syncCommands() {
-        pc.sync(gamepad2.y, gamepad2.a, gamepad2.right_trigger);
-        nc.sync(gamepad2.dpad_up, gamepad2.dpad_down, gamepad2.left_trigger);
-    }
-    private void handleCommands(long now) {
-        if (gamepad2.b || batteryFault) {
-            syncCommands(); pollen.off(); nectar.off(); return;
+
+    // B toggles run/stop. Y changes the selected direction, even while OFF.
+    // The configured REVERSE motor direction is the normal intake direction.
+    // Negative power reverses that direction without changing SDK configuration.
+    private static final class IntakeCommand {
+        private static final long REVERSAL_PAUSE_NS = 250_000_000L;
+        boolean enabled, reversed, bOld, yOld;
+        long pauseUntil;
+
+        void sync(boolean b, boolean y) {
+            enabled = false;
+            reversed = false;
+            bOld = b;
+            yOld = y;
+            pauseUntil = 0;
         }
-        pc.update(gamepad2.y, gamepad2.a, gamepad2.right_trigger);
-        nc.update(gamepad2.dpad_up, gamepad2.dpad_down, gamepad2.left_trigger);
+
+        void update(boolean b, boolean y, long now) {
+            if (b && !bOld) enabled = !enabled;
+            if (y && !yOld) {
+                reversed = !reversed;
+                // Stop briefly before applying opposite full power. Also covers
+                // a reversal selected just after stopping the motor.
+                pauseUntil = now + REVERSAL_PAUSE_NS;
+            }
+            bOld = b;
+            yOld = y;
+        }
+
+        double power(long now) {
+            if (!enabled || now < pauseUntil) return 0.0;
+            return reversed ? -1.0 : 1.0;
+        }
+
+        String status(long now) {
+            String direction = reversed ? "REVERSED" : "NORMAL";
+            return (!enabled ? "OFF" : now < pauseUntil ? "REVERSING (PAUSE)" : "ON (100%)")
+                    + " | " + direction;
+        }
+    }
+
+    private void syncCommands() {
+        pc.sync(gamepad2.a);
+        secondaryIntake.sync(gamepad2.b, gamepad2.y);
+    }
+
+    private void handleCommands(long now) {
+        pc.update(gamepad2.a);
+        if (batteryFault || pollen.fault != null) pc.enabled = false;
+        // Shooter faults do not silently disable or toggle the separate intake.
+        secondaryIntake.update(gamepad2.b, gamepad2.y, now);
     }
 
     // Isolation test: let the REV Hub run its native velocity feedback loop.
