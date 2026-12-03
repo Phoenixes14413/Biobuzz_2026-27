@@ -7,7 +7,7 @@ import com.qualcomm.robotcore.hardware.HardwareMap;
 
 /** Shared physical conventions for TeleOp and timed autonomous.
  * Positive forward, left and turn mean forward, left and CCW respectively.
- * Signs below preserve old forward/turn inputs and reverse the reported bad strafe.
+ * Forward unchanged from the tested four-way package; lateral output reversed.
  * VERIFY on the actual robot; change only the corresponding sign if necessary.
  */
 public final class BioBuzzDrive {
@@ -15,7 +15,7 @@ public final class BioBuzzDrive {
     public static final String FL = "frontLeft", FR = "frontRight", BL = "backLeft", BR = "backRight";
     public static final DcMotorSimple.Direction LEFT_DIRECTION = DcMotorSimple.Direction.FORWARD;
     public static final DcMotorSimple.Direction RIGHT_DIRECTION = DcMotorSimple.Direction.REVERSE;
-    public static final double FORWARD_SIGN = -1.0;
+    public static final double FORWARD_SIGN = 1.0;
     public static final double LEFT_SIGN = 1.0;
     public static final double TURN_SIGN = 1.0;
 

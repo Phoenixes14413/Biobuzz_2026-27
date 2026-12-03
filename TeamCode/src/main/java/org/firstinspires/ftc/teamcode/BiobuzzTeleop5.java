@@ -30,6 +30,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             setup(intake,false);setup(intake2,true);intake2.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
             prefs=hardwareMap.appContext.getSharedPreferences("biobuzz_single_shooter_v1",Context.MODE_PRIVATE);
             shooter=new Launcher();
+            telemetry.addLine("DIRECTION FIX V3 | F+ L+ | stick Y inverted");
             telemetry.addLine("G1 full field-centric | BACK zero | RB precision | A auto IMU | Dpad L/R select IMU");
             telemetry.addLine("G2 A shooter | B intake2 | Y reverse | Dpad up/down RPM | left stick Y intake");
             telemetry.addLine("Adaptive shooter; gate opens only at speed");
@@ -55,6 +56,11 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                     telemetry.addData("Battery","%.2f V | min %.2f%s",battery,minBattery,batteryFault?" LOCKED":"");
                     telemetry.addData("Heading","%.1f deg (%s)",Math.toDegrees(drive.heading),drive.source);
                     telemetry.addData("IMU difference","%.1f deg",Math.toDegrees(drive.difference));telemetry.addData("Wall reset",drive.resetStatus);
+                    telemetry.addData("Yaw relative (imu / imu2)","%.1f / %.1f deg",Math.toDegrees(drive.yaw1),Math.toDegrees(drive.yaw2));
+                    telemetry.addData("Raw stick X / Y","%.2f / %.2f",gamepad1.left_stick_x,gamepad1.left_stick_y);
+                    telemetry.addData("Field F / L","%.2f / %.2f",drive.fieldF,drive.fieldL);
+                    telemetry.addData("Robot F / L","%.2f / %.2f",drive.robotF,drive.robotL);
+                    telemetry.addData("Motor FL / FR / BL / BR","%.2f / %.2f / %.2f / %.2f",drive.motors[0].getPower(),drive.motors[1].getPower(),drive.motors[2].getPower(),drive.motors[3].getPower());
                     telemetry.addData("Intake","%.2f",in);telemetry.addData("Intake2","%.1f | %s",in2,secondReverse?"REVERSED":"NORMAL");
                     telemetry.addData("Intake2 port",intake2.getConnectionInfo()+" / "+intake2.getPortNumber());
                     shooter.show();telemetry.update();lastTelemetry=now;
@@ -157,8 +163,19 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         }
     }
 
+    static double[] fieldTranslation(double stickX,double stickY){
+        double f=-deadband(stickY),l=-deadband(stickX);
+        double norm=Math.max(1,Math.hypot(f,l));
+        return new double[]{f/norm,l/norm};
+    }
+
     /** Fully field-centric drive; no robot-relative fallback or bumper override. */
     private static final class FieldDrive {
+        // FTC yaw is CCW positive with correct hub mounting orientations.
+        // Only change a yaw sign after verifying physical CCW rotation reads negative.
+        private static final double IMU1_YAW_SIGN = 1.0;
+        private static final double IMU2_YAW_SIGN = 1.0;
+        private double fieldF,fieldL,robotF,robotL;
         private final DcMotorEx[] motors;
         private final IMU imu1,imu2;
         private double yaw1=Double.NaN,yaw2=Double.NaN,old1=Double.NaN,old2=Double.NaN;
@@ -189,7 +206,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             resetStatus=valid(heading)?"Zeroed":"No readable IMU";
         }
         private void read(long now){
-            yaw1=wrap(yaw(imu1)-offset1);yaw2=wrap(yaw(imu2)-offset2);
+            yaw1=wrap(IMU1_YAW_SIGN*(yaw(imu1)-offset1));yaw2=wrap(IMU2_YAW_SIGN*(yaw(imu2)-offset2));
             boolean both=valid(yaw1)&&valid(yaw2);
             difference=both?Math.abs(wrap(yaw1-yaw2)):Double.NaN;
             if(both&&valid(old1)&&valid(old2)&&oldTime!=0&&now-oldTime<150_000_000L&&difference>Math.toRadians(12)){
@@ -225,12 +242,16 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 return;
             }
             if(!valid(heading)){stop();return;}
-            double f=-dead(g.left_stick_y),l=-dead(g.left_stick_x),r=-dead(g.right_stick_x);
-            double norm=Math.max(1,Math.hypot(f,l));
-            double[] robot=BioBuzzDrive.robotRelative(f/norm,l/norm,heading);
+            // Gamepad up is NEGATIVE Y; left is NEGATIVE X. Convert to
+            // forward-positive, left-positive BEFORE the inverse heading rotation.
+            double[] field=fieldTranslation(g.left_stick_x,g.left_stick_y);
+            fieldF=field[0];fieldL=field[1];
+            double[] robot=BioBuzzDrive.robotRelative(fieldF,fieldL,heading);
+            robotF=robot[0];robotL=robot[1];
+            double r=-dead(g.right_stick_x);
             double turn=.55*r+.45*r*r*r;
-            BioBuzzDrive.drive(motors,robot[0],robot[1],turn,g.right_bumper?.35:1);
+            BioBuzzDrive.drive(motors,robotF,robotL,turn,g.right_bumper?.35:1);
         }
-        public void stop(){BioBuzzDrive.stop(motors);}
+        public void stop(){fieldF=fieldL=robotF=robotL=0;BioBuzzDrive.stop(motors);}
     }
 }
