@@ -10,18 +10,24 @@ import com.qualcomm.robotcore.hardware.*;
 /** Competition TeleOp: full field-centric translation, original adaptive shooter. */
 @TeleOp(name="BiobuzzTeleop5", group="Linear Opmode")
 public class BiobuzzTeleop5 extends LinearOpMode {
-    private static final int MAX_RPM=6000, INITIAL_RPM=4000, RPM_STEP=150;
+    private static final int MAX_RPM=6000, SHOOTER_RPM=3550; // fixed shooter speed
     private static final double TICKS_PER_REV=28, REF_V=12, GATE_CLOSED=150.0/300, GATE_OPEN=90.0/300;
     private static final long SAMPLE_NS=40_000_000L, READY_NS=150_000_000L, LEARN_COOLDOWN_NS=400_000_000L;
     private static final double MIN_V=9,MAX_V=15,READY_RPM=150;
+    // Shoot button (G2 RB hold) feed directions -- same as BiobuzzTimedAuton.
+    private static final double FEED_INTAKE=-1.0, FEED_INTAKE2=1.0;
+    // Shooter jam detection: after reaching speed, if RPM stays below JAM_FRACTION of target
+    // for JAM_NS, cut shooter power, close gate and reverse intakes for JAM_CLEAR_NS, then re-spin.
+    private static final double JAM_FRACTION=0.5;
+    private static final long JAM_NS=300_000_000L, JAM_CLEAR_NS=600_000_000L;
     private FieldDrive drive;
     private DcMotorEx intake,intake2;
     private Launcher shooter;
     private SharedPreferences prefs;
     private double battery=Double.NaN,minBattery=Double.POSITIVE_INFINITY;
-    private boolean batteryFault,shootOn,secondOn,secondReverse,aOld,bOld,yOld,upOld,downOld;
+    private boolean batteryFault,shootOn,secondOn,secondReverse,aOld,bOld,yOld,debugView,backOld;
     private long pauseUntil;
-    private int rpm=INITIAL_RPM;
+    private final int rpm=SHOOTER_RPM;
 
     @Override public final void runOpMode(){
         try{
@@ -31,12 +37,13 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             prefs=hardwareMap.appContext.getSharedPreferences("biobuzz_single_shooter_v1",Context.MODE_PRIVATE);
             shooter=new Launcher();
             telemetry.addLine("DIRECTION FIX V3 | F+ L+ | stick Y inverted");
-            telemetry.addLine("G1 full field-centric | BACK zero | RB precision | A auto IMU | Dpad L/R select IMU");
-            telemetry.addLine("G2 A shooter | B intake2 | Y reverse | Dpad up/down RPM | left stick Y intake");
+            telemetry.addLine("G1 full field-centric | Y or BACK zero heading | X heading hold | RB precision | A auto IMU | Dpad L/R select IMU");
+            telemetry.addLine("G2 RB HOLD = auto-shoot (spin up, feed only when READY)");
+            telemetry.addLine("G2 A shooter ("+SHOOTER_RPM+" RPM) | B intake2 | Y reverse | left stick Y intake | right stick Y intake2 | BACK debug view");
             telemetry.addLine("Adaptive shooter; gate opens only at speed");
             telemetry.update();waitForStart();if(isStopRequested())return;
-            drive.start(gamepad1);aOld=gamepad2.a;bOld=gamepad2.b;yOld=gamepad2.y;upOld=gamepad2.dpad_up;downOld=gamepad2.dpad_down;
-            long lastBattery=0,lastTelemetry=0;
+            drive.start(gamepad1);aOld=gamepad2.a;bOld=gamepad2.b;yOld=gamepad2.y;backOld=gamepad2.back;
+            long lastBattery=0,lastTelemetry=0;int lastJams=0;boolean wasReady=false;
             while(opModeIsActive()){
                 long now=System.nanoTime();
                 if(now-lastBattery>=SAMPLE_NS){battery=readBattery();lastBattery=now;if(valid(battery))minBattery=Math.min(minBattery,battery);
@@ -44,16 +51,38 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 if(gamepad2.a&&!aOld)shootOn=!shootOn;
                 if(gamepad2.b&&!bOld)secondOn=!secondOn;
                 if(gamepad2.y&&!yOld){secondReverse=!secondReverse;pauseUntil=now+250_000_000L;}
-                if(gamepad2.dpad_up&&!upOld)rpm=Math.min(MAX_RPM,rpm+RPM_STEP);
-                if(gamepad2.dpad_down&&!downOld)rpm=Math.max(0,rpm-RPM_STEP);
-                aOld=gamepad2.a;bOld=gamepad2.b;yOld=gamepad2.y;upOld=gamepad2.dpad_up;downOld=gamepad2.dpad_down;
+                if(gamepad2.back&&!backOld)debugView=!debugView;
+                aOld=gamepad2.a;bOld=gamepad2.b;yOld=gamepad2.y;backOld=gamepad2.back;
                 if(batteryFault||shooter.fault!=null)shootOn=false;
                 drive.update(gamepad1,now);
-                double in=deadband(gamepad2.left_stick_y),in2=secondOn&&now>=pauseUntil?(secondReverse?-1:1):0;
+                // Left stick: intake (inverted). Right stick: intake2 -- down = B's default
+                // direction, up = reverse. Stick overrides the B/Y toggle while it's moved.
+                double in=-deadband(gamepad2.left_stick_y),stick2=deadband(gamepad2.right_stick_y);
+                double in2=stick2!=0?stick2:secondOn&&now>=pauseUntil?(secondReverse?-1:1):0;
+                // G2 RB held = auto-shoot: shooter spins up and intakes feed ONLY while READY,
+                // so every shot waits for full speed. Overrides manual intake controls.
+                boolean shootHeld=gamepad2.right_bumper&&!batteryFault&&shooter.fault==null;
+                if(batteryFault)shooter.off();else shooter.update(shootOn||shootHeld?rpm:0,now);
+                if(shooter.clearing(now)){in=-FEED_INTAKE;in2=-FEED_INTAKE2;} // jam: back pieces out
+                else if(shootHeld){in=shooter.ready?FEED_INTAKE:0;in2=shooter.ready?FEED_INTAKE2:0;}
                 intake.setPower(in);intake2.setPower(in2);
-                if(batteryFault)shooter.off();else shooter.update(shootOn?rpm:0,now);
-                if(now-lastTelemetry>=100_000_000L){
+                if(shooter.jams!=lastJams){lastJams=shooter.jams;try{gamepad2.rumble(400);}catch(RuntimeException ignored){}}
+                // Short double-buzz on G2 the first time the shooter reaches speed after spin-up
+                // (not after every shot). everReady resets when the shooter stops or jams.
+                if(shooter.everReady&&!wasReady){try{gamepad2.rumbleBlips(2);}catch(RuntimeException ignored){}}
+                wasReady=shooter.everReady;
+                if(now-lastTelemetry>=100_000_000L&&!debugView){
+                    // Driver view: only what matters mid-match.
+                    shooter.showShort();
+                    telemetry.addData("Heading","%.0f deg | hold %s",Math.toDegrees(drive.heading),drive.holdStatus);
+                    if(!"Zeroed".equals(drive.resetStatus))telemetry.addData("Heading reset",drive.resetStatus);
+                    telemetry.addData("Intake / Intake2","%.1f / %.1f%s",in,in2,secondReverse?" (B REVERSED)":"");
+                    telemetry.addData("Battery","%.1f V%s",battery,batteryFault?" LOCKED - SHOOTER OFF":"");
+                    telemetry.addLine("G2 BACK: debug view");
+                    telemetry.update();lastTelemetry=now;
+                }else if(now-lastTelemetry>=100_000_000L){
                     telemetry.addData("Battery","%.2f V | min %.2f%s",battery,minBattery,batteryFault?" LOCKED":"");
+                    telemetry.addData("Heading hold","%s | target %.1f deg",drive.holdStatus,Math.toDegrees(drive.holdTarget));
                     telemetry.addData("Heading","%.1f deg (%s)",Math.toDegrees(drive.heading),drive.source);
                     telemetry.addData("IMU difference","%.1f deg",Math.toDegrees(drive.difference));telemetry.addData("Wall reset",drive.resetStatus);
                     telemetry.addData("Yaw relative (imu / imu2)","%.1f / %.1f deg",Math.toDegrees(drive.yaw1),Math.toDegrees(drive.yaw2));
@@ -106,6 +135,13 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         DcMotorEx motor;ServoImplEx gate;final Model model=new Model();
         String fault,key;int target,faultTarget;double raw=Double.NaN,filtered=Double.NaN,integral,duty,oldX,oldV,reference,peak,faultRpm,faultVolts,faultDuty;
         long sampleTime,readySince,learnAfter,stallSince,reverseSince;boolean gateOpen,ready,previousLearn,wasRunning;
+        long jamSince,jamUntil;boolean everReady;int jams;
+        boolean clearing(long now){return now<jamUntil;}
+        void jam(long now){
+            setGate(false,now);motor.setPower(0);duty=integral=0;
+            jamUntil=now+JAM_CLEAR_NS;jams++;jamSince=0;everReady=false;
+            ready=false;readySince=sampleTime=stallSince=0;previousLearn=false;
+        }
         Launcher(){try{
             motor=hardwareMap.get(DcMotorEx.class,"pollenOuttake");setup(motor,true);motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
             gate=hardwareMap.tryGet(ServoImplEx.class,"pollenGate");if(gate!=null){gateOpen=true;gate.setPwmRange(new PwmControl.PwmRange(500,2500));gate.setPosition(GATE_CLOSED);gateOpen=false;}else telemetry.addLine("No pollenGate configured");
@@ -119,6 +155,7 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 if(!valid(battery)||battery<MIN_V||battery>MAX_V){fail("Battery invalid");return;}
                 rpm=Math.min(MAX_RPM,rpm);
                 if(rpm!=target){setGate(false,now);readySince=0;ready=false;target=rpm;}
+                if(clearing(now)){motor.setPower(0);duty=0;sampleTime=0;return;} // jam clear: wheel off, then re-spin
                 if(sampleTime!=0&&now-sampleTime<SAMPLE_NS)return;
                 boolean first=sampleTime==0;double dt=first?.04:(now-sampleTime)*1e-9;
                 if(dt>.25){fail("Control loop stalled");return;}
@@ -134,8 +171,14 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                 if(Math.abs(reference-target)<1&&!((unsat>=limit&&error>0)||(unsat<=0&&error<0)))integral=clamp(integral+model.ki*(Math.abs(error)>.05?.15:1)*error*dt,-.35,.35);
                 duty=clamp(clamp(ff+model.kp*error+integral,0,limit)*REF_V/battery,0,1);motor.setPower(duty);
                 if(!checkFaults(now))return;
+                // Jam: was at speed, now held far below it (a normal shot only dips briefly).
+                if(everReady&&target>=1000&&Math.abs(reference-target)<1&&raw<JAM_FRACTION*target){
+                    if(jamSince==0)jamSince=now;
+                    if(now-jamSince>=JAM_NS){jam(now);return;}
+                }else jamSince=0;
                 boolean band=target>=500&&Math.abs(reference-target)<1&&Math.abs(raw-target)<=READY_RPM&&Math.abs(filtered-target)<=READY_RPM;
                 if(band){if(readySince==0)readySince=now;ready=now-readySince>=READY_NS;}else{readySince=0;ready=false;}
+                if(ready)everReady=true;
                 setGate(ready,now);previousLearn=!gateOpen&&now>=learnAfter;oldX=x;oldV=battery;sampleTime=now;
             }catch(RuntimeException e){fail("SDK: "+e.getMessage());}
         }
@@ -149,13 +192,18 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             if(gate!=null&&(gateOpen||fault!=null))try{gate.setPosition(GATE_CLOSED);gateOpen=false;learnAfter=System.nanoTime()+LEARN_COOLDOWN_NS;}catch(RuntimeException e){if(fault==null)fault="Gate close failed";}
             if(motor!=null)try{motor.setPower(0);}catch(RuntimeException e){if(fault==null)fault="Motor stop failed";}
             if(wasRunning&&fault==null&&model.learned){model.applyModel();save();}
-            wasRunning=false;target=0;reference=duty=integral=0;ready=false;readySince=sampleTime=stallSince=reverseSince=0;previousLearn=false;raw=filtered=Double.NaN;
+            wasRunning=false;jamUntil=jamSince=0;everReady=false;target=0;reference=duty=integral=0;ready=false;readySince=sampleTime=stallSince=reverseSince=0;previousLearn=false;raw=filtered=Double.NaN;
         }
         void fail(String why){if(fault==null){fault=why;faultTarget=target;faultRpm=raw;faultVolts=battery;faultDuty=duty;}off();}
         void load(){try{String[] v=prefs.getString(key,"").split(",");if(v.length!=3)return;double a=Double.parseDouble(v[0]),b=Double.parseDouble(v[1]),c=Double.parseDouble(v[2]);if(!Model.plausible(a,b,c))return;model.theta[0]=a;model.theta[1]=b;model.theta[2]=c;model.loaded=true;model.applyModel();}catch(RuntimeException ignored){}}
         void save(){try{prefs.edit().putString(key,model.theta[0]+","+model.theta[1]+","+model.theta[2]).apply();}catch(RuntimeException ignored){}}
+        void showShort(){
+            String state=fault!=null?"FAULT: "+fault:clearing(System.nanoTime())?"JAM - clearing":target==0?"OFF":ready?">>> READY <<<":"spinning up";
+            telemetry.addData("Shooter","%s | %.0f / %d RPM%s",state,valid(raw)?raw:0,rpm,jams>0?" | jams "+jams:"");
+        }
         void show(){
             telemetry.addData("Shooter","%s | selected %d | target %d | actual %.0f RPM",fault!=null?"FAULT: "+fault:target==0?"OFF":ready?"READY":"RUNNING",rpm,target,raw);
+            telemetry.addData("Shooter jams","%d%s",jams,clearing(System.nanoTime())?" (clearing now)":"");
             telemetry.addData("Shooter power/gate","%.0f%% | %s",100*duty,gate==null?"MISSING":gateOpen?"OPEN":"CLOSED");
             if(fault!=null)telemetry.addData("Fault snapshot","%d RPM | %.0f actual | %.2f V | %.2f duty",faultTarget,faultRpm,faultVolts,faultDuty);
             {telemetry.addData("Ramp RPM",reference);telemetry.addData("PI/F","%.3f %.3f %.3f %.3f",model.kp,model.ki,model.kv,model.ks);telemetry.addData("Model","%s | %d samples | %d transient",model.learned?"ADAPTIVE":model.loaded?"SAVED":"BASELINE",model.samples,model.transientSamples);}
@@ -175,6 +223,20 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         // Only change a yaw sign after verifying physical CCW rotation reads negative.
         private static final double IMU1_YAW_SIGN = 1.0;
         private static final double IMU2_YAW_SIGN = 1.0;
+        // Heading hold: when the turn stick is released, the robot keeps pointing where it stopped
+        // (fights drift while strafing and recovers from bumps). G1 X toggles it.
+        // If the robot spins AWAY instead of correcting, flip HOLD_SIGN to -1.0.
+        private static final double HOLD_SIGN = 1.0;
+        private static final double HOLD_KP = 1.2;                      // turn power per radian of error
+        private static final double HOLD_MAX = 0.35;                    // max correction turn power
+        private static final double HOLD_DEADBAND = Math.toRadians(1);  // ignore tiny errors (no jitter)
+        private static final double HOLD_ABORT = Math.toRadians(30);    // bigger error = hold turns itself off
+        private static final long HOLD_CAPTURE_NS = 250_000_000L;       // let turn momentum settle first
+        public double holdTarget=Double.NaN;
+        public boolean holdOn=true;
+        public String holdStatus="ON";
+        private long releasedAt;
+        private boolean lastX;
         private double fieldF,fieldL,robotF,robotL;
         private final DcMotorEx[] motors;
         private final IMU imu1,imu2;
@@ -197,11 +259,13 @@ public class BiobuzzTeleop5 extends LinearOpMode {
         private static double wrap(double a){return Math.atan2(Math.sin(a),Math.cos(a));}
         private static boolean valid(double x){return Double.isFinite(x);}
         private static double dead(double x){return Math.abs(x)<=.04?0:Math.copySign((Math.abs(x)-.04)/.96,x);}
-        public void start(Gamepad g){zero();lastBack=g.back;}
+        // Heading reset: BACK or Y on gamepad1.
+        private static boolean resetPressed(Gamepad g){return g.back||g.y;}
+        public void start(Gamepad g){zero();lastBack=resetPressed(g);}
         // Software offsets preserve the zero without resetting the hardware yaw mid-match.
         private void zero(){
             double a=yaw(imu1),b=yaw(imu2);bad1=!valid(a);bad2=!valid(b);
-            offset1=a;offset2=b;old1=old2=Double.NaN;oldTime=0;
+            offset1=a;offset2=b;old1=old2=Double.NaN;oldTime=0;holdTarget=Double.NaN;
             heading=(!bad1||!bad2)?0:Double.NaN;source="RESET";difference=Double.NaN;
             resetStatus=valid(heading)?"Zeroed":"No readable IMU";
         }
@@ -226,9 +290,14 @@ public class BiobuzzTeleop5 extends LinearOpMode {
             else{heading=Double.NaN;source="NONE - DRIVE LOCKED";}
         }
         public void update(Gamepad g,long now){
+            int oldPref=pref;
             if(g.a)pref=0;else if(g.dpad_left)pref=1;else if(g.dpad_right)pref=2;
-            if(g.back&&!lastBack){pending=true;resetStart=now;stillSince=0;mask=0;resetStatus="Waiting for stillness";}
-            lastBack=g.back;read(now);
+            if(pref!=oldPref)holdTarget=Double.NaN; // heading source changed: recapture
+            if(g.x&&!lastX){holdOn=!holdOn;holdTarget=Double.NaN;}
+            lastX=g.x;
+            boolean reset=resetPressed(g);
+            if(reset&&!lastBack){pending=true;resetStart=now;stillSince=0;mask=0;resetStatus="Waiting for stillness";}
+            lastBack=reset;read(now);
             if(pending){
                 stop();
                 // Raw yaw permits recovery even if a sensor had no valid offset at start.
@@ -238,18 +307,34 @@ public class BiobuzzTeleop5 extends LinearOpMode {
                     mask=m;stillSince=now;still1=a;still2=b;
                 }
                 if(now-stillSince>=300_000_000L){zero();pending=false;try{g.rumble(160);}catch(RuntimeException ignored){}}
-                else if(now-resetStart>=2_000_000_000L){pending=false;resetStatus="Timeout: press BACK again";}
+                else if(now-resetStart>=2_000_000_000L){pending=false;resetStatus="Timeout: press Y/BACK again";}
                 return;
             }
-            if(!valid(heading)){stop();return;}
+            if(!valid(heading)){holdTarget=Double.NaN;stop();return;}
             // Gamepad up is NEGATIVE Y; left is NEGATIVE X. Convert to
             // forward-positive, left-positive BEFORE the inverse heading rotation.
             double[] field=fieldTranslation(g.left_stick_x,g.left_stick_y);
             fieldF=field[0];fieldL=field[1];
             double[] robot=BioBuzzDrive.robotRelative(fieldF,fieldL,heading);
             robotF=robot[0];robotL=robot[1];
-            double r=-dead(g.right_stick_x);
+            double r=dead(g.right_stick_x); // rotation direction reversed
             double turn=.55*r+.45*r*r*r;
+            if(r!=0||!holdOn){
+                holdTarget=Double.NaN;releasedAt=now;holdStatus=holdOn?"ON (turning)":"OFF";
+            }else if(!valid(holdTarget)){
+                holdStatus="ON (settling)";
+                if(now-releasedAt>=HOLD_CAPTURE_NS)holdTarget=heading;
+            }
+            if(r==0&&holdOn&&valid(holdTarget)){
+                double err=wrap(holdTarget-heading);
+                if(Math.abs(err)>HOLD_ABORT){
+                    holdOn=false;holdTarget=Double.NaN;
+                    holdStatus="AUTO-OFF (big error / hit?) - G1 X to re-enable";
+                }else{
+                    turn=Math.abs(err)<HOLD_DEADBAND?0:clamp(HOLD_SIGN*HOLD_KP*err,-HOLD_MAX,HOLD_MAX);
+                    holdStatus="ON (holding)";
+                }
+            }
             BioBuzzDrive.drive(motors,robotF,robotL,turn,g.right_bumper?.35:1);
         }
         public void stop(){fieldF=fieldL=robotF=robotL=0;BioBuzzDrive.stop(motors);}
