@@ -17,11 +17,16 @@ public class BiobuzzTimedAuton extends LinearOpMode {
     private static final double SETTLE_SECONDS = 0.25;
 
     // Updated shooter target; retain the original hub PIDF.
-    private static final int SHOOTER_RPM = 3550; // same as BiobuzzTeleop5
-    private static final double SPINUP_TIMEOUT_S = 3.0; // feed anyway (gate-interlocked) if never READY
+    private static final int SHOOTER_RPM = 3600; // same as BiobuzzTeleop5
+    private static final double SPINUP_TIMEOUT_S = 3.0; // continue into bounded feed window, still RPM-interlocked
     private static final double SHOOTER_TICKS_PER_REV = 28.0;
     private static final double SHOOTER_READY_RPM = 100.0;
-    private static final long READY_NS = 150_000_000L;
+    // Feed entry is deliberately tighter than the drop-out threshold (hysteresis).
+    private static final long READY_NS = 200_000_000L;
+    private static final double FEED_CUTOFF_RPM = 150.0;
+    private static final long GATE_LEAD_NS = 100_000_000L;
+    private static final long FEED_PULSE_NS = 300_000_000L;
+    private static final long RECOVERY_NS = 300_000_000L;
     private static final double INTAKE_POWER = -1.0;
     private static final double INTAKE2_POWER = 1.0;
     private static final double GATE_CLOSED = 150.0 / 300.0;
@@ -31,12 +36,13 @@ public class BiobuzzTimedAuton extends LinearOpMode {
     private DcMotorEx shooter, intake, intake2;
     private ServoImplEx gate;
     private long readySince, stallSince;
-    private boolean gateOpen;
+    private boolean gateOpen, feeding;
+    private enum FeedPhase { WAIT_READY, OPEN_GATE, FEED, RECOVER }
 
     @Override public void runOpMode() {
         try {
             initHardware();
-            telemetry.addLine("Shooter to READY (max 3 s) -> feed 10 s (only while READY) -> forward 20 in -> right 60 in");
+            telemetry.addLine("Shooter to READY (max 3 s) -> paced feed 10 s -> forward 20 in -> right 60 in");
             telemetry.addData("Shooter target RPM", SHOOTER_RPM);
             telemetry.addData("Forward seconds", 20.0 / FORWARD_IPS);
             telemetry.addData("Right seconds", 60.0 / STRAFE_IPS);
@@ -59,9 +65,9 @@ public class BiobuzzTimedAuton extends LinearOpMode {
         shooter.setVelocity(SHOOTER_RPM * SHOOTER_TICKS_PER_REV / 60.0);
         if (!waitWithShooter(SPINUP_TIMEOUT_S, "Shooter spin-up", false, true)) return false;
 
-        // Feed for 10 s. Intakes only run while the shooter is READY, so each shot
-        // waits for the wheel to recover speed -> consistent shot distance.
-        if (!waitWithShooter(10.0, "Feeding (pauses while shooter recovers)", true, false)) return false;
+        // Ten seconds of wall-clock feeding, including recovery intervals.
+        // No ball sensor: pulses are feed attempts, not a confirmed shot count.
+        if (!waitWithShooter(10.0, "Paced feeding", true, false)) return false;
         stopMechanisms();
 
         // Distance conversion only; movement uses the exact calibration engine.
@@ -78,6 +84,7 @@ public class BiobuzzTimedAuton extends LinearOpMode {
         intake2 = hardwareMap.get(DcMotorEx.class, "intake2");
         setupIntake(intake, false);
         setupIntake(intake2, true);
+        intake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
         intake2.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
 
         gate = hardwareMap.tryGet(ServoImplEx.class, "pollenGate");
@@ -102,10 +109,17 @@ public class BiobuzzTimedAuton extends LinearOpMode {
 
     /**
      * Runs the shooter loop for up to {@code seconds}.
-     * feed: run intakes only while READY (gate open). untilReady: return as soon as READY.
+     * feed: run bounded, RPM-interlocked pulses. untilReady: return at stable speed.
+     * The gate stays closed during spin-up and recovery.
      */
     private boolean waitWithShooter(double seconds, String step, boolean feed, boolean untilReady) {
         long start = System.nanoTime(), lastTelemetry = 0;
+        long phaseSince = start;
+        FeedPhase phase = FeedPhase.WAIT_READY;
+        int pulses = 0, earlyStops = 0;
+        readySince = 0;
+        setFeed(false);
+        setGate(false);
         while (opModeIsActive() && (System.nanoTime() - start) < seconds * 1e9) {
             long now = System.nanoTime();
             double rpm = shooter.getVelocity() * 60.0 / SHOOTER_TICKS_PER_REV;
@@ -120,14 +134,51 @@ public class BiobuzzTimedAuton extends LinearOpMode {
                     throw new IllegalStateException("Shooter stalled");
             } else stallSince = 0;
 
-            if (Math.abs(rpm - SHOOTER_RPM) <= SHOOTER_READY_RPM) {
+            double error = Math.abs(rpm - SHOOTER_RPM);
+            if (error <= SHOOTER_READY_RPM) {
                 if (readySince == 0) readySince = now;
             } else readySince = 0;
             boolean ready = readySince != 0 && now - readySince >= READY_NS;
-            setGate(ready);
+
             if (feed) {
-                intake.setPower(ready ? INTAKE_POWER : 0);
-                intake2.setPower(ready ? INTAKE2_POWER : 0);
+                switch (phase) {
+                    case WAIT_READY:
+                    case RECOVER:
+                        // A fresh stable window and a minimum off-time are required.
+                        if (ready && (phase == FeedPhase.WAIT_READY
+                                || now - phaseSince >= RECOVERY_NS)) {
+                            setGate(true);
+                            phase = FeedPhase.OPEN_GATE;
+                            phaseSince = now;
+                        }
+                        break;
+                    case OPEN_GATE:
+                        // Let the servo open before starting either intake.
+                        if (error > SHOOTER_READY_RPM) {
+                            setGate(false);
+                            readySince = 0;
+                            phase = FeedPhase.RECOVER;
+                            phaseSince = now;
+                        } else if (now - phaseSince >= (gate == null ? 0 : GATE_LEAD_NS)) {
+                            setFeed(true);
+                            pulses++;
+                            phase = FeedPhase.FEED;
+                            phaseSince = now;
+                        }
+                        break;
+                    case FEED:
+                        // End the pulse immediately on a speed droop or overshoot.
+                        // Even without a detectable droop, stop after a bounded pulse.
+                        if (error > FEED_CUTOFF_RPM || now - phaseSince >= FEED_PULSE_NS) {
+                            if (error > FEED_CUTOFF_RPM) earlyStops++;
+                            setFeed(false);
+                            setGate(false);
+                            readySince = 0;
+                            phase = FeedPhase.RECOVER;
+                            phaseSince = now;
+                        }
+                        break;
+                }
             }
             if (untilReady && ready) return opModeIsActive();
             if (now - lastTelemetry >= 100_000_000L) {
@@ -136,11 +187,16 @@ public class BiobuzzTimedAuton extends LinearOpMode {
                 telemetry.addData("Shooter", "%.0f / %d RPM", rpm, SHOOTER_RPM);
                 telemetry.addData("Gate", gate == null ? "Not configured" : gateOpen ? "Open" : "Closed");
                 telemetry.addData("Shooter ready", ready ? "YES" : "no");
+                telemetry.addData("Feed phase", feed ? phase.toString() : "SPIN-UP");
+                telemetry.addData("Feed attempts / RPM cutoffs", "%d / %d", pulses, earlyStops);
+                telemetry.addData("Battery", "%.2f V", volts);
                 telemetry.update();
                 lastTelemetry = now;
             }
             sleep(10);
         }
+        setFeed(false);
+        setGate(false);
         return opModeIsActive();
     }
 
@@ -159,6 +215,13 @@ public class BiobuzzTimedAuton extends LinearOpMode {
         return result;
     }
 
+    private void setFeed(boolean on) {
+        if (feeding == on) return;
+        intake.setPower(on ? INTAKE_POWER : 0);
+        intake2.setPower(on ? INTAKE2_POWER : 0);
+        feeding = on;
+    }
+
     private void setGate(boolean open) {
         if (gate != null && gateOpen != open) gate.setPosition(open ? GATE_OPEN : GATE_CLOSED);
         gateOpen = open && gate != null;
@@ -170,6 +233,7 @@ public class BiobuzzTimedAuton extends LinearOpMode {
         safeStop(intake2);
         if (gate != null) try { gate.setPosition(GATE_CLOSED); } catch (RuntimeException ignored) { }
         gateOpen = false;
+        feeding = false;
         safeStop(shooter);
         readySince = stallSince = 0;
     }

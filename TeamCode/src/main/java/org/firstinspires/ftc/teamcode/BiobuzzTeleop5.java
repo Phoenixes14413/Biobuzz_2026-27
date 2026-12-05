@@ -10,7 +10,7 @@ import com.qualcomm.robotcore.hardware.*;
 /** Competition TeleOp: full field-centric translation, original adaptive shooter. */
 @TeleOp(name="BiobuzzTeleop5", group="Linear Opmode")
 public class BiobuzzTeleop5 extends LinearOpMode {
-    private static final int MAX_RPM=6000, SHOOTER_RPM=3550; // fixed shooter speed
+    private static final int MAX_RPM=6000, SHOOTER_RPM=3600; // fixed shooter speed
     private static final double TICKS_PER_REV=28, REF_V=12, GATE_CLOSED=150.0/300, GATE_OPEN=90.0/300;
     private static final long SAMPLE_NS=40_000_000L, READY_NS=150_000_000L, LEARN_COOLDOWN_NS=400_000_000L;
     private static final double MIN_V=9,MAX_V=15,READY_RPM=150;
